@@ -13,7 +13,7 @@ use crate::Volumes;
 /// A syncjob defines a source and a final destination, optionally passing via another volume.
 /// Although it is optional, the value has to be provided to help the algorithm
 ///
-#[derive(PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq, Hash, Clone)]
 pub struct SyncJobMeta {
     /// Source volume
     pub(crate) src: String,
@@ -72,19 +72,22 @@ impl SyncJobMeta {
             inner: SyncJobInner { tx: Some(tx), rx },
         })
     }
+
+    pub(crate) fn signature(&self) -> String {
+        format!(
+            "{} -{}-> {}",
+            self.src,
+            if self.via == self.dst { "_" } else { &self.via },
+            self.dst
+        )
+    }
 }
 
 /// [`SyncJobMeta`] [`Debug`] implementation.
 ///
 impl Debug for SyncJobMeta {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} -{}-> {}",
-            self.src,
-            if self.via == self.dst { "_" } else { &self.via },
-            self.dst
-        )
+        write!(f, "{}", self.signature())
     }
 }
 
@@ -126,7 +129,7 @@ impl Hash for SyncJobInner {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SyncJob {
-    meta: SyncJobMeta,
+    pub meta: SyncJobMeta,
     pub src: PathBuf,
     pub dst: PathBuf,
     /// Implementation details
@@ -173,13 +176,15 @@ impl SyncJobs {
         self.0.insert(syncjob);
     }
 
-    // pub fn len(&self) -> usize {
-    //     self.0.len()
-    // }
+    #[allow(unused)]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
 
-    // pub fn contains(&self, syncjob: &SyncJob) -> bool {
-    //     self.0.contains(syncjob)
-    // }
+    #[allow(unused)]
+    pub fn contains(&self, syncjob: &SyncJob) -> bool {
+        self.0.contains(syncjob)
+    }
 }
 
 impl IntoIterator for SyncJobs {
@@ -188,5 +193,14 @@ impl IntoIterator for SyncJobs {
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a SyncJobs {
+    type Item = &'a SyncJob;
+    type IntoIter = std::collections::hash_set::Iter<'a, SyncJob>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
     }
 }

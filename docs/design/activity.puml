@@ -2,6 +2,7 @@
 
 start
 
+' FIXME: Update to the new watch-oriented architecture
 :Read config file;
 :Retrieve list of roots;
 

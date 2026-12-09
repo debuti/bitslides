@@ -147,9 +147,12 @@ pub async fn slide(config: GlobalConfig) -> Result<Token> {
         Tracer::new(&sinks).await?
     };
 
-    // Main channels
+    // Main channels (See docs/notify.puml)
+    // Cancellation channel to listen for the user's hang-up. Its one-shot and we are done.
     let (cancellation_tx, cancellation_rx) = oneshot::channel::<()>();
+    // Event channel, from the watcher to the core, for sending events
     let (event_tx, event_rx) = mpsc::channel::<Event>(config::EVENT_CHANNEL_CAPACITY);
+    // Command channel, from the core to the watcher, to modify the watched objects
     // FIXME: Create an enum instead of raw Strings
     let (command_tx, command_rx) = mpsc::channel::<String>(config::COMMAND_CHANNEL_CAPACITY);
 
@@ -165,7 +168,8 @@ pub async fn slide(config: GlobalConfig) -> Result<Token> {
 // /// Tidy up the volumes.
 // ///
 // /// This function traverses the slides of each volume and applies the rules defined in the .slide.yml file.
-// ///
+// /// 
+// /// Ex. Move all the mailbox movies to the drive's movies folder
 // pub async fn tidy_up() {
 //     unimplemented!();
 //     /*

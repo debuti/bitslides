@@ -10,6 +10,52 @@ use std::fs::canonicalize;
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
+/// FIXME: Add docs to this fn
+async fn register_syncjob(
+    tracer: &Tracer,
+    command_tx: &mpsc::Sender<String>,
+    move_req: MoveStrategy,
+    dry_run: bool,
+    mut syncjob: SyncJob,
+    syncjob_triggers: &mut Vec<(SyncJobMeta, PathBuf, mpsc::Sender<()>)>,
+) -> Result<()> {
+    log::debug!("Syncing {:?}", syncjob);
+    let trace = tracer.annotate_author(format!("{syncjob:?}"));
+    let Some(trigger) = syncjob.take_trigger() else {
+        bail!("No trigger found for sync job {syncjob:?}");
+    };
+    syncjob_triggers.push((syncjob.meta.clone(), syncjob.src.clone(), trigger));
+
+    command_tx
+        .send(format!("watchr {}", syncjob.src.display()))
+        .await?;
+
+    // Spawn a new tokio async task for this syncjob
+    // Drop the JoinHandle. The async task is now free to die when it finishes its job
+
+    // Syncjob loop
+    // FIXME: Retrieve the handle to control its lifetime and ensure it is properly shutdown (see https://github.com/debuti/bitslides/pull/5#discussion_r3299838669)
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = sync_slide(&syncjob, dry_run, &trace, &move_req).await {
+                bail!(
+                    "Error syncing {:?} -> {:?}: {:?}",
+                    syncjob.src,
+                    syncjob.dst,
+                    e
+                );
+            }
+            // FIXME: Maybe use tokio::sync::notify here instead!
+            // None is received when the mpsc::Sender is dropped
+            if syncjob.borrow_receiver().recv().await.is_none() {
+                return Ok(());
+            }
+        }
+    });
+
+    Ok(())
+}
+
 /// Core task creation
 ///
 /// The core receives events and, if needed, triggers commands. It also
@@ -34,7 +80,7 @@ pub(crate) fn core(
     tokio::spawn(async move {
         let rootsets = config.rootsets;
 
-        // Analyze current volumes
+        // Current volumes
         let mut volumes = volume_discovery(&rootsets);
 
         // Now analyze the volumes to generate the sync jobs
@@ -42,51 +88,29 @@ pub(crate) fn core(
 
         log::debug!("Initial syncjobs: {syncjobs:#?}");
 
-        let mut syncjob_triggers: Vec<(PathBuf, mpsc::Sender<()>)> = vec![];
+        // Collection of objects to trigger a syncjob from the core
+        // FIXME: I dont like this concept. Can we improve?
+        let mut syncjob_triggers: Vec<(SyncJobMeta, PathBuf, mpsc::Sender<()>)> = vec![];
 
-        for mut syncjob in syncjobs {
-            log::debug!("Syncing {:?}", syncjob);
-            let trace = tracer.annotate_author(format!("{syncjob:?}"));
-            let move_req = move_req.clone();
-            let Some(trigger) = syncjob.take_trigger() else {
-                bail!("No trigger found for sync job {syncjob:?}");
-            };
-            syncjob_triggers.push((syncjob.src.clone(), trigger));
-
-            command_tx
-                .send(format!("watchr {}", syncjob.src.display()))
-                .await?;
-
-            // Spawn a new tokio async task for this syncjob
-            // Drop the JoinHandle. The async task is now free to die when it finishes its job
-
-            // Syncjob loop
-            // FIXME: Retrieve the handle to control its lifetime and ensure it is properly shutdown (see https://github.com/debuti/bitslides/pull/5#discussion_r3299838669)
-            tokio::spawn(async move {
-                loop {
-                    if let Err(e) = sync_slide(&syncjob, config.dry_run, &trace, &move_req).await {
-                        bail!(
-                            "Error syncing {:?} -> {:?}: {:?}",
-                            syncjob.src,
-                            syncjob.dst,
-                            e
-                        );
-                    }
-                    // FIXME: Maybe use tokio::sync::notify here instead!
-                    // None is received when the mpsc::Sender is dropped
-                    if syncjob.borrow_receiver().recv().await.is_none() {
-                        return Ok(());
-                    }
-                }
-            });
+        for syncjob in syncjobs {
+            register_syncjob(
+                &tracer,
+                &command_tx,
+                move_req.clone(),
+                config.dry_run,
+                syncjob,
+                &mut syncjob_triggers,
+            )
+            .await?;
         }
 
-        // Core main loop
+        // Core main loop. Exits if the event_tx drops
         'event_loop: while let Some(event) = event_rx.recv().await {
             let event_paths: Vec<PathBuf> = event.paths.iter().flat_map(canonicalize).collect();
 
             match event.kind {
                 EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_) => {
+                    // FIXME: Move the following block to its own fn 
                     // See if the path is a volume (New/Removed volumes, for example, if a usb stick is connected to the system)
                     for rootset in &rootsets {
                         // Every rootset contains a 1-N roots, which volumes will all share the same keyword (or otherwise wont be recognized as volumes)
@@ -128,9 +152,31 @@ pub(crate) fn core(
 
                                         let new_syncjobs = build_syncjobs(&mut volumes)?;
 
+                                        'a: for syncjob in new_syncjobs {
+                                            for (meta, _, _) in &syncjob_triggers {
+                                                if *meta == syncjob.meta {
+                                                    // Syncjob already found. Skip
+                                                    continue 'a;
+                                                }
+                                            }
+
+                                            // The syncjob wasnt found
+                                            // New syncjob that has to be launched
+                                            register_syncjob(
+                                                &tracer,
+                                                &command_tx,
+                                                move_req.clone(),
+                                                config.dry_run,
+                                                syncjob,
+                                                &mut syncjob_triggers,
+                                            )
+                                            .await?;
+                                        }
+
+                                        // CONTINUE THIS TASK HERE
                                         // TODO:
-                                        // * Rerun volume discovery (on the new rootset) && syncjobs build (over new volumes)
-                                        // * Add new syncjobs to database and trigger them
+                                        // * Drop the running syncjobs that are no longer in new_syncjobs
+                                        //   (removing their trigger closes the channel and ends the task)
                                         // * Add a test for this event
                                     }
                                     continue;
@@ -141,6 +187,7 @@ pub(crate) fn core(
                         }
                     }
 
+                    // FIXME: Move the following block to its own fn
                     // See if the path is a slide (New/Removed slides)
                     for volume in &volumes {
                         let slides_path = volume.slides_path();
@@ -164,8 +211,9 @@ pub(crate) fn core(
                         }
                     }
 
+                    // FIXME: Move the following block to its own fn
                     // See if the path is a syncjob (New/Changed/Removed data)
-                    for (path, trigger) in &syncjob_triggers {
+                    for (_, path, trigger) in &syncjob_triggers {
                         // Check if any event path is within the watched directory
                         for event_path in &event_paths {
                             if event_path.starts_with(path) {
