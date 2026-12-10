@@ -1,30 +1,50 @@
 use crate::config::GlobalConfig;
 use crate::fs;
 use crate::fs::MoveStrategy;
-use crate::Volume;
 use crate::{Rootset, Tracer, Volumes};
 use crate::{SyncJob, SyncJobMeta, SyncJobs};
 use anyhow::{anyhow, bail, Result};
 use notify::{Event, EventKind};
+use std::collections::{HashMap, HashSet};
 use std::fs::canonicalize;
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
-/// FIXME: Add docs to this fn
+/// A syncjob task that is running.
+struct Running {
+    /// Folder the syncjob moves files out of
+    src: PathBuf,
+    /// Wakes the syncjob up. Dropping it closes the channel and ends the task.
+    trigger: mpsc::Sender<()>,
+}
+
+/// Running syncjobs, indexed by their identity.
+type RunningSyncJobs = HashMap<SyncJobMeta, Running>;
+
+/// Start a syncjob task and keep its trigger in `running`.
+///
+/// The task syncs the slide once and then again every time it is triggered.
+/// It ends when its trigger is dropped.
 async fn register_syncjob(
     tracer: &Tracer,
     command_tx: &mpsc::Sender<String>,
     move_req: MoveStrategy,
     dry_run: bool,
     mut syncjob: SyncJob,
-    syncjob_triggers: &mut Vec<(SyncJobMeta, PathBuf, mpsc::Sender<()>)>,
+    running: &mut RunningSyncJobs,
 ) -> Result<()> {
     log::debug!("Syncing {:?}", syncjob);
     let trace = tracer.annotate_author(format!("{syncjob:?}"));
     let Some(trigger) = syncjob.take_trigger() else {
         bail!("No trigger found for sync job {syncjob:?}");
     };
-    syncjob_triggers.push((syncjob.meta.clone(), syncjob.src.clone(), trigger));
+    running.insert(
+        syncjob.meta.clone(),
+        Running {
+            src: syncjob.src.clone(),
+            trigger,
+        },
+    );
 
     command_tx
         .send(format!("watchr {}", syncjob.src.display()))
@@ -59,7 +79,7 @@ async fn register_syncjob(
 /// Core task creation
 ///
 /// The core receives events and, if needed, triggers commands. It also
-/// spawns as many syncjob tasks as needed.
+/// starts and stops the syncjob tasks so they match the volumes present.
 ///
 pub(crate) fn core(
     tracer: &Tracer,
@@ -79,144 +99,57 @@ pub(crate) fn core(
     // FIXME: Retrieve the handle to control its lifetime and ensure it is properly shutdown (see https://github.com/debuti/bitslides/pull/5#discussion_r3299838669)
     tokio::spawn(async move {
         let rootsets = config.rootsets;
+        let mut volumes = Volumes::new();
+        let mut running = RunningSyncJobs::new();
 
-        // Current volumes
-        let mut volumes = volume_discovery(&rootsets);
-
-        // Now analyze the volumes to generate the sync jobs
-        let syncjobs = build_syncjobs(&mut volumes)?;
-
-        log::debug!("Initial syncjobs: {syncjobs:#?}");
-
-        // Collection of objects to trigger a syncjob from the core
-        // FIXME: I dont like this concept. Can we improve?
-        let mut syncjob_triggers: Vec<(SyncJobMeta, PathBuf, mpsc::Sender<()>)> = vec![];
-
-        for syncjob in syncjobs {
-            register_syncjob(
-                &tracer,
-                &command_tx,
-                move_req.clone(),
-                config.dry_run,
-                syncjob,
-                &mut syncjob_triggers,
-            )
-            .await?;
-        }
+        reconcile(
+            &tracer,
+            &command_tx,
+            &move_req,
+            config.dry_run,
+            &rootsets,
+            &mut volumes,
+            &mut running,
+        )
+        .await?;
 
         // Core main loop. Exits if the event_tx drops
         'event_loop: while let Some(event) = event_rx.recv().await {
-            let event_paths: Vec<PathBuf> = event.paths.iter().flat_map(canonicalize).collect();
-
             match event.kind {
                 EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_) => {
-                    // FIXME: Move the following block to its own fn 
-                    // See if the path is a volume (New/Removed volumes, for example, if a usb stick is connected to the system)
-                    for rootset in &rootsets {
-                        // Every rootset contains a 1-N roots, which volumes will all share the same keyword (or otherwise wont be recognized as volumes)
-                        for root in &rootset.roots {
-                            for event_path in &event_paths {
-                                // New/removed volume
-                                if is_direct_child_folder(root, event_path) && event_path.is_dir() {
-                                    let volume = Volume::from_path(event_path, &rootset.keyword);
+                    // Paths of removed items can't be canonicalized, so keep the raw ones too
+                    let mut event_paths = event.paths.clone();
+                    event_paths.extend(event.paths.iter().flat_map(canonicalize));
 
-                                    if let Some(volume) = volume {
-                                        // Check if the volume is already identified
-                                        if volumes.contains(&volume) {
-                                            let _ = tracer
-                                            .async_log(
-                                                "Event",
-                                                &format!(
-                                                    "volume change identified {}, but already identified. Skipping",
-                                                    event_path.display()
-                                                ),
-                                            )
-                                            .await;
-
-                                            // Skip this volume. Glitch?
-                                            continue;
-                                        }
-
-                                        let _ = tracer
-                                            .async_log(
-                                                "Event",
-                                                &format!(
-                                                    "volume change identified {}",
-                                                    event_path.display()
-                                                ),
-                                            )
-                                            .await;
-
-                                        // Add the new volume to the current volumes
-                                        volumes.insert(volume);
-
-                                        let new_syncjobs = build_syncjobs(&mut volumes)?;
-
-                                        'a: for syncjob in new_syncjobs {
-                                            for (meta, _, _) in &syncjob_triggers {
-                                                if *meta == syncjob.meta {
-                                                    // Syncjob already found. Skip
-                                                    continue 'a;
-                                                }
-                                            }
-
-                                            // The syncjob wasnt found
-                                            // New syncjob that has to be launched
-                                            register_syncjob(
-                                                &tracer,
-                                                &command_tx,
-                                                move_req.clone(),
-                                                config.dry_run,
-                                                syncjob,
-                                                &mut syncjob_triggers,
-                                            )
-                                            .await?;
-                                        }
-
-                                        // CONTINUE THIS TASK HERE
-                                        // TODO:
-                                        // * Drop the running syncjobs that are no longer in new_syncjobs
-                                        //   (removing their trigger closes the channel and ends the task)
-                                        // * Add a test for this event
-                                    }
-                                    continue;
-                                }
-                                // New/removed root
-                                if root == event_path && event_path.is_dir() {}
-                            }
-                        }
-                    }
-
-                    // FIXME: Move the following block to its own fn
-                    // See if the path is a slide (New/Removed slides)
-                    for volume in &volumes {
-                        let slides_path = volume.slides_path();
-                        for event_path in &event_paths {
-                            if is_direct_child_folder(&slides_path, event_path)
-                                && event_path.is_dir()
-                            {
-                                let _ = tracer
-                                    .async_log(
-                                        "Event",
-                                        &format!(
-                                            "slides change identified {}",
-                                            event_path.display()
-                                        ),
-                                    )
-                                    .await;
-                                // TODO:
-                                // * Rerun syncjobs build (over the new volume)
-                                // * Add new syncjobs to db and trigger
-                            }
+                    // A volume or a slide appeared or disappeared: bring the syncjobs up to date
+                    if event_paths
+                        .iter()
+                        .any(|path| is_structural(&rootsets, &volumes, path))
+                    {
+                        let _ = tracer
+                            .async_log("Event", &format!("structural change {:?}", event.paths))
+                            .await;
+                        if let Err(e) = reconcile(
+                            &tracer,
+                            &command_tx,
+                            &move_req,
+                            config.dry_run,
+                            &rootsets,
+                            &mut volumes,
+                            &mut running,
+                        )
+                        .await
+                        {
+                            log::error!("Reconcile failed: {e:?}");
                         }
                     }
 
                     // FIXME: Move the following block to its own fn
                     // See if the path is a syncjob (New/Changed/Removed data)
-                    for (_, path, trigger) in &syncjob_triggers {
+                    for Running { src, trigger } in running.values() {
                         // Check if any event path is within the watched directory
                         for event_path in &event_paths {
-                            if event_path.starts_with(path) {
+                            if event_path.starts_with(src) {
                                 let _ = tracer
                                     .async_log(
                                         "Event",
@@ -239,6 +172,79 @@ pub(crate) fn core(
 
         Ok::<(), anyhow::Error>(())
     });
+}
+
+/// Bring the running syncjobs in line with the volumes currently present.
+///
+/// Rescans the rootsets, starts the syncjobs that are missing and stops the
+/// ones that are no longer wanted (dropping their trigger ends their task).
+async fn reconcile(
+    tracer: &Tracer,
+    command_tx: &mpsc::Sender<String>,
+    move_req: &MoveStrategy,
+    dry_run: bool,
+    rootsets: &[Rootset],
+    volumes: &mut Volumes,
+    running: &mut RunningSyncJobs,
+) -> Result<()> {
+    *volumes = volume_discovery(rootsets);
+    let desired = build_syncjobs(volumes)?;
+
+    let running_metas: HashSet<SyncJobMeta> = running.keys().cloned().collect();
+    let desired_metas: HashSet<SyncJobMeta> =
+        (&desired).into_iter().map(|s| s.meta.clone()).collect();
+    let (to_start, to_stop) = plan(&running_metas, &desired_metas);
+
+    for meta in to_stop {
+        log::info!("Stopping syncjob {meta:?}");
+        running.remove(&meta);
+    }
+
+    for syncjob in desired {
+        if to_start.contains(&syncjob.meta) {
+            register_syncjob(
+                tracer,
+                command_tx,
+                move_req.clone(),
+                dry_run,
+                syncjob,
+                running,
+            )
+            .await?;
+        }
+    }
+
+    log::debug!("Running syncjobs: {:#?}", running.keys());
+    Ok(())
+}
+
+/// Decide which syncjobs to start and which to stop.
+///
+/// Returns `(to_start, to_stop)`.
+fn plan(
+    running: &HashSet<SyncJobMeta>,
+    desired: &HashSet<SyncJobMeta>,
+) -> (HashSet<SyncJobMeta>, HashSet<SyncJobMeta>) {
+    let to_start = desired.difference(running).cloned().collect();
+    let to_stop = running.difference(desired).cloned().collect();
+    (to_start, to_stop)
+}
+
+/// Whether a change in `path` may add or remove volumes or slides.
+///
+/// That is: a root itself, a direct child of a root (a volume), or a direct
+/// child of a volume's slides folder (a slide). It doesn't look at the disk,
+/// so it also works for paths that no longer exist.
+fn is_structural(rootsets: &[Rootset], volumes: &Volumes, path: &Path) -> bool {
+    let in_roots = rootsets
+        .iter()
+        .flat_map(|rootset| &rootset.roots)
+        .any(|root| root == path || is_direct_child_folder(root, path));
+
+    in_roots
+        || volumes
+            .into_iter()
+            .any(|volume| is_direct_child_folder(&volume.slides_path(), path))
 }
 
 fn is_direct_child_folder(root: &Path, event_path: &Path) -> bool {
@@ -433,5 +439,39 @@ mod tests {
                 .activate(&volumes)
                 .unwrap()
         ));
+    }
+
+    /// Test that reconcile's plan starts what is missing and stops what is left over
+    #[test]
+    fn test_plan() {
+        let a = SyncJobMeta::new("a", "b", "b");
+        let b = SyncJobMeta::new("a", "c", "c");
+        let c = SyncJobMeta::new("b", "a", "a");
+        let running = HashSet::from([a.clone(), b.clone()]);
+        let desired = HashSet::from([b.clone(), c.clone()]);
+
+        let (to_start, to_stop) = plan(&running, &desired);
+
+        assert_eq!(to_start, HashSet::from([c]));
+        assert_eq!(to_stop, HashSet::from([a]));
+    }
+
+    /// Test which paths count as a change of volumes or slides
+    #[test]
+    fn test_is_structural() {
+        let rootsets = [Rootset {
+            keyword: "slides".into(),
+            roots: vec![PathBuf::from("/media")],
+        }];
+        let volumes = Volumes::new();
+
+        assert!(is_structural(&rootsets, &volumes, Path::new("/media")));
+        assert!(is_structural(&rootsets, &volumes, Path::new("/media/usb")));
+        assert!(!is_structural(
+            &rootsets,
+            &volumes,
+            Path::new("/media/usb/x")
+        ));
+        assert!(!is_structural(&rootsets, &volumes, Path::new("/mnt/usb")));
     }
 }
