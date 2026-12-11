@@ -117,7 +117,10 @@ pub(crate) fn core(
         'event_loop: while let Some(event) = event_rx.recv().await {
             match event.kind {
                 EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_) => {
-                    // Paths of removed items can't be canonicalized, so keep the raw ones too
+                    // Match both the raw paths and their canonical form: the roots may be
+                    // given through symlinks, so only the canonical path matches them, while
+                    // removed paths can't be canonicalized (they no longer exist), so only
+                    // the raw path is left. Extending keeps both.
                     let mut event_paths = event.paths.clone();
                     event_paths.extend(event.paths.iter().flat_map(canonicalize));
 
@@ -239,11 +242,13 @@ fn plan<'a>(
 /// child of a volume's slides folder (a slide). It doesn't look at the disk,
 /// so it also works for paths that no longer exist.
 fn is_structural(rootsets: &[Rootset], volumes: &Volumes, path: &Path) -> bool {
+    // A root itself, or a folder right inside one (a volume)
     let in_roots = rootsets
         .iter()
         .flat_map(|rootset| &rootset.roots)
         .any(|root| root == path || is_direct_child_folder(root, path));
 
+    // ...or a folder right inside a volume's slides folder (a slide)
     in_roots
         || volumes
             .into_iter()
@@ -457,6 +462,71 @@ mod tests {
 
         assert_eq!(to_start, HashSet::from([&c]));
         assert_eq!(to_stop, HashSet::from([&a]));
+    }
+
+    /// Test that reconcile starts the syncjobs of the volumes present and
+    /// stops those of a volume that disappears
+    #[tokio::test]
+    async fn test_reconcile() {
+        let ctx = setup().unwrap();
+        let rootsets = [Rootset {
+            keyword: "slides".into(),
+            roots: ctx.roots.clone(),
+        }];
+        let tracer = Tracer::new(&[crate::tracer::Sink::File(
+            &ctx.temp_dir.path().join("test.trace"),
+        )])
+        .await
+        .unwrap();
+        let move_req = MoveStrategy {
+            collision: crate::config::CollisionPolicy::Fail,
+            safe: false,
+            check: None,
+            retries: 1,
+        };
+        let (command_tx, mut command_rx) = mpsc::channel(100);
+        let mut volumes = Volumes::new();
+        let mut running = RunningSyncJobs::new();
+
+        // Action: First reconcile starts every syncjob (see test_build_syncjobs)
+        reconcile(
+            &tracer,
+            &command_tx,
+            &move_req,
+            true,
+            &rootsets,
+            &mut volumes,
+            &mut running,
+        )
+        .await
+        .unwrap();
+
+        // Check: 10 syncjobs, each one asked to be watched
+        assert_eq!(running.len(), 10);
+        let mut watches = 0;
+        while command_rx.try_recv().is_ok() {
+            watches += 1;
+        }
+        assert_eq!(watches, 10);
+
+        // Action: The "els" volume disappears and reconcile runs again
+        std::fs::remove_dir_all(ctx.roots[1].join("els")).unwrap();
+        reconcile(
+            &tracer,
+            &command_tx,
+            &move_req,
+            true,
+            &rootsets,
+            &mut volumes,
+            &mut running,
+        )
+        .await
+        .unwrap();
+
+        // Check: Its 3 syncjobs are stopped, the rest are kept and not restarted
+        assert_eq!(running.len(), 7);
+        assert!(running.keys().all(|meta| meta.src != "els"));
+        assert!(command_rx.try_recv().is_err());
     }
 
     /// Test which paths count as a change of volumes or slides
