@@ -224,7 +224,7 @@ async fn test_file_monitoring_behavior() {
             rootsets: vec![Rootset {
                 keyword: "slides".to_string(),
                 roots: ctx.roots.clone(),
-            }],
+            }].into(),
             dry_run: false,
             trace: Some(trace_path.clone()),
             check: Some(Algorithm::MD5),

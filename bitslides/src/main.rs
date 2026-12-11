@@ -1,5 +1,5 @@
 use anyhow::{bail, Result};
-use bitslideslib::{slide, Algorithm, CollisionPolicy, GlobalConfig, Rootset};
+use bitslideslib::{slide, Algorithm, CollisionPolicy, GlobalConfig, Rootset, Rootsets};
 use chrono::prelude::*;
 use config::DEFAULT_KEYWORD;
 use std::path::PathBuf;
@@ -42,9 +42,9 @@ fn generate_trace_path(trace_fmt: &str) -> Option<PathBuf> {
 
 /// Processes all configuration files and returns a list of `Rootset` instances.
 ///
-fn process_all_configs(config_paths: Vec<&PathBuf>) -> Result<(Vec<Rootset>, Option<PathBuf>)> {
+fn process_all_configs(config_paths: Vec<&PathBuf>) -> Result<(Rootsets, Option<PathBuf>)> {
     let mut success = false;
-    let mut rootsets = Vec::new();
+    let mut rootsets = Rootsets::new();
     let mut trace = None;
 
     for config_path in config_paths {

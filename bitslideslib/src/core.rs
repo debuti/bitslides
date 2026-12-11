@@ -1,7 +1,7 @@
 use crate::config::GlobalConfig;
 use crate::fs;
 use crate::fs::MoveStrategy;
-use crate::{Rootset, Tracer, Volumes};
+use crate::{Rootsets, Tracer, Volumes};
 use crate::{SyncJob, SyncJobMeta, SyncJobs};
 use anyhow::{anyhow, bail, Result};
 use notify::{Event, EventKind};
@@ -186,11 +186,11 @@ async fn reconcile(
     command_tx: &mpsc::Sender<String>,
     move_req: &MoveStrategy,
     dry_run: bool,
-    rootsets: &[Rootset],
+    rootsets: &Rootsets,
     volumes: &mut Volumes,
     running: &mut RunningSyncJobs,
 ) -> Result<()> {
-    *volumes = volume_discovery(rootsets);
+    *volumes = rootsets.discover_volumes();
     let desired = build_syncjobs(volumes)?;
 
     let running_metas: HashSet<&SyncJobMeta> = running.keys().collect();
@@ -241,11 +241,10 @@ fn plan<'a>(
 /// That is: a root itself, a direct child of a root (a volume), or a direct
 /// child of a volume's slides folder (a slide). It doesn't look at the disk,
 /// so it also works for paths that no longer exist.
-fn is_structural(rootsets: &[Rootset], volumes: &Volumes, path: &Path) -> bool {
+fn is_structural(rootsets: &Rootsets, volumes: &Volumes, path: &Path) -> bool {
     // A root itself, or a folder right inside one (a volume)
     let in_roots = rootsets
-        .iter()
-        .flat_map(|rootset| &rootset.roots)
+        .roots()
         .any(|root| root == path || is_direct_child_folder(root, path));
 
     // ...or a folder right inside a volume's slides folder (a slide)
@@ -267,20 +266,6 @@ fn is_direct_child_folder(root: &Path, event_path: &Path) -> bool {
     } else {
         false
     }
-}
-
-/// Discover volumes in the rootsets
-fn volume_discovery(rootsets: &[Rootset]) -> Volumes {
-    let mut result = Volumes::new();
-
-    // Analyze each rootset to extract volumes and slides
-    for rootset in rootsets {
-        let some_volumes = rootset.into_volumes();
-        result.extend(some_volumes);
-    }
-
-    log::debug!("Volumes for all configs: {result:#?}");
-    result
 }
 
 /// Compose the sync jobs from the volume information.
@@ -388,7 +373,7 @@ mod tests {
 
     use super::*;
     pub(crate) use crate::tests::setup;
-    use crate::Rootset;
+    use crate::{Rootset, Rootsets};
 
     /// Test the building of sync jobs between volumes
     #[test]
@@ -469,10 +454,10 @@ mod tests {
     #[tokio::test]
     async fn test_reconcile() {
         let ctx = setup().unwrap();
-        let rootsets = [Rootset {
+        let rootsets = Rootsets::from(vec![Rootset {
             keyword: "slides".into(),
             roots: ctx.roots.clone(),
-        }];
+        }]);
         let tracer = Tracer::new(&[crate::tracer::Sink::File(
             &ctx.temp_dir.path().join("test.trace"),
         )])
@@ -532,10 +517,10 @@ mod tests {
     /// Test which paths count as a change of volumes or slides
     #[test]
     fn test_is_structural() {
-        let rootsets = [Rootset {
+        let rootsets = Rootsets::from(vec![Rootset {
             keyword: "slides".into(),
             roots: vec![PathBuf::from("/media")],
-        }];
+        }]);
         let volumes = Volumes::new();
 
         assert!(is_structural(&rootsets, &volumes, Path::new("/media")));

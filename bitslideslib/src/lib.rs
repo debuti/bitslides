@@ -36,7 +36,7 @@ mod tracer;
 mod volume;
 
 pub use config::{Algorithm, CollisionPolicy, GlobalConfig};
-pub use rootset::Rootset;
+pub use rootset::{Rootset, Rootsets};
 pub use token::Token;
 
 /// Watcher task creation
