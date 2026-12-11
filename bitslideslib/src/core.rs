@@ -190,20 +190,21 @@ async fn reconcile(
     *volumes = volume_discovery(rootsets);
     let desired = build_syncjobs(volumes)?;
 
-    // Stop the syncjobs that are no longer wanted (dropping the trigger ends
-    // their task), then start the missing ones. Only references are kept, so
-    // nothing is cloned.
+    let running_metas: HashSet<&SyncJobMeta> = running.keys().collect();
     let desired_metas: HashSet<&SyncJobMeta> = (&desired).into_iter().map(|s| &s.meta).collect();
-    running.retain(|meta, _| {
-        let keep = desired_metas.contains(meta);
-        if !keep {
-            log::info!("Stopping syncjob {meta:?}");
-        }
-        keep
-    });
+    let (to_start, to_stop) = plan(&running_metas, &desired_metas);
+    // Only the deltas (usually few or none) are cloned, to release the
+    // borrows on `running` and `desired` before mutating/consuming them.
+    let to_start: HashSet<SyncJobMeta> = to_start.into_iter().cloned().collect();
+    let to_stop: Vec<SyncJobMeta> = to_stop.into_iter().cloned().collect();
+
+    for meta in to_stop {
+        log::info!("Stopping syncjob {meta:?}");
+        running.remove(&meta);
+    }
 
     for syncjob in desired {
-        if !running.contains_key(&syncjob.meta) {
+        if to_start.contains(&syncjob.meta) {
             register_syncjob(
                 tracer,
                 command_tx,
@@ -218,6 +219,18 @@ async fn reconcile(
 
     log::debug!("Running syncjobs: {:#?}", running.keys());
     Ok(())
+}
+
+/// Decide which syncjobs to start and which to stop.
+///
+/// Returns `(to_start, to_stop)`. Works on references, so nothing is cloned.
+fn plan<'a>(
+    running: &HashSet<&'a SyncJobMeta>,
+    desired: &HashSet<&'a SyncJobMeta>,
+) -> (HashSet<&'a SyncJobMeta>, HashSet<&'a SyncJobMeta>) {
+    let to_start = desired.difference(running).copied().collect();
+    let to_stop = running.difference(desired).copied().collect();
+    (to_start, to_stop)
 }
 
 /// Whether a change in `path` may add or remove volumes or slides.
@@ -429,6 +442,21 @@ mod tests {
                 .activate(&volumes)
                 .unwrap()
         ));
+    }
+
+    /// Test that reconcile's plan starts what is missing and stops what is left over
+    #[test]
+    fn test_plan() {
+        let a = SyncJobMeta::new("a", "b", "b");
+        let b = SyncJobMeta::new("a", "c", "c");
+        let c = SyncJobMeta::new("b", "a", "a");
+        let running = HashSet::from([&a, &b]);
+        let desired = HashSet::from([&b, &c]);
+
+        let (to_start, to_stop) = plan(&running, &desired);
+
+        assert_eq!(to_start, HashSet::from([&c]));
+        assert_eq!(to_stop, HashSet::from([&a]));
     }
 
     /// Test which paths count as a change of volumes or slides
