@@ -17,6 +17,43 @@ pub struct Rootset {
     pub roots: Vec<PathBuf>,
 }
 
+/// All the configured rootsets
+#[derive(Debug, Clone, Default, Hash, PartialEq, Eq)]
+pub struct Rootsets(Vec<Rootset>);
+
+impl Rootsets {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, rootset: Rootset) {
+        self.0.push(rootset);
+    }
+
+    /// Every root of every rootset
+    pub fn roots(&self) -> impl Iterator<Item = &PathBuf> {
+        self.0.iter().flat_map(|rootset| &rootset.roots)
+    }
+
+    /// Discover the volumes in all the rootsets
+    #[must_use]
+    pub fn discover_volumes(&self) -> Volumes {
+        let mut result = Volumes::new();
+        for rootset in &self.0 {
+            result.extend(rootset.into_volumes());
+        }
+        log::debug!("Volumes for all configs: {result:#?}");
+        result
+    }
+}
+
+impl From<Vec<Rootset>> for Rootsets {
+    fn from(rootsets: Vec<Rootset>) -> Self {
+        Self(rootsets)
+    }
+}
+
 impl Rootset {
     #[must_use]
     pub const fn new(keyword: String, roots: Vec<PathBuf>) -> Self {
